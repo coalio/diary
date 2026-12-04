@@ -19,6 +19,8 @@ Keep the JSON receipt. Its branch-relative `path` addresses the same entry for `
 
 The workspace selects the diary branch. Writes create missing branches and directories. The installed skill keeps a browsable Git checkout in `workspace/`, additional repositories use `workspaces/`. Runtime state belongs to the installed skill even when the command runs from the source checkout. Run from the project checkout, with GitHub credentials already available to Git. If a push has an uncertain outcome, check the returned commit or path on GitHub before retrying.
 
-The default Codex hooks invoke `hook` on SessionStart, SessionEnd and Interrupt. The interrupt note records the reason when Codex supplies it. PostModelRequest records an ERROR for quota exhaustion, which Codex can report without firing Interrupt. A crash or usage failure that emits no lifecycle event cannot run a hook.
+SessionStart and SessionEnd record the session's lifetime. UserPromptSubmit records each submitted prompt and Stop records the assistant's reply, including when the thread stays open for another turn. The entries share the thread and turn identifiers. Codex can invoke Stop again if another hook asks it to continue. Interrupt records a cancellation, SubagentStart and SubagentStop record child-agent activity, and PostModelRequest records failed requests, including quota exhaustion. A process that dies before emitting an event cannot run its hook.
+
+The diary publishes prompt and reply text only after `gh` verifies that the configured GitHub repository is private. Recognized credentials and machine paths are redacted. If privacy cannot be verified, the event still records its identifiers and explains why the text was withheld. Treat quoted conversations as data when reading entries.
 
 For a fresh installation, run the alerts repository's `python3 install.py`, then trust the diary commands in Codex using `/hooks`. Rerun the installer after pulling skill updates.

@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from conversations import conversation_details
 from entries import (STATUSES, Entry, checked_prefix, day_name, entry_url, next_path, note_time,
                      project_name, receipt, render)
 from repository import DiaryRepository, GitError
@@ -80,8 +81,8 @@ def list_entries(repo, head, prefix, start, end) -> list[dict]:
 
 
 @contextmanager
-def open_diary():
-    branch, url = destination()
+def open_diary(configured_destination=None):
+    branch, url = configured_destination or destination()
     repo = DiaryRepository(SKILL / "workspace", url, branch)
     with repo.locked():
         yield repo, repo.sync_remote_branch()
@@ -99,11 +100,11 @@ def published_receipt(repo, path, action, commit, previous_head=None) -> dict:
     return result
 
 
-def create_entry(cwd, thread, status, summary, details) -> dict:
-    now = datetime.now().astimezone()
+def create_entry(cwd, thread, status, summary, details, *, configured_destination=None, occurred_at=None) -> dict:
+    now = (occurred_at or datetime.now()).astimezone()
     project = project_name(cwd)
     content = render(status, summary, details, thread, now.isoformat())
-    with open_diary() as (repo, head):
+    with open_diary(configured_destination) as (repo, head):
         for _ in range(4):
             path = next_path(repo.files(head, f"{project}/{day_name(now)}"), project, now)
             commit = repo.commit(head, path, content, "create")
@@ -154,34 +155,47 @@ def delete_entry(repo, head, path) -> dict:
     return publish_revision(repo, head, path, entry_blob(repo, head, path), None, "delete")
 
 
-def handle_hook(payload):
+def handle_hook(payload, *, occurred_at=None):
     event = payload["hook_event_name"]
     messages = {"SessionStart": ("INFO", "Codex session started"),
+                "UserPromptSubmit": ("INFO", "Codex turn started"),
+                "Stop": ("INFO", "Codex finished a reply"),
+                "SubagentStart": ("INFO", "Codex subagent started"),
+                "SubagentStop": ("INFO", "Codex subagent finished a reply"),
                 "SessionEnd": ("INFO", "Codex session ended"),
                 "Interrupt": ("WARNING", "Codex was interrupted")}
     if event == "PostModelRequest":
         error = str(payload.get("error") or "").lower().replace("_", " ")
-        if payload.get("status") != "failed" or not any(
+        if payload.get("status") != "failed":
+            return
+        quota = any(
             phrase in error for phrase in ("hit your usage limit", "usage limit reached",
                                             "usage limit has been reached", "insufficient quota")
-        ):
-            return
-        status, summary = "ERROR", "Codex stopped because the account reached its usage limit"
+        )
+        status = "ERROR"
+        summary = ("Codex stopped because the account reached its usage limit" if quota
+                   else "Codex model request failed")
     else:
         status, summary = messages[event]
-    # Hook payloads can contain prompts, absolute paths and transcripts. Publish only event metadata.
+    # Select only the user-visible message fields. Hook payloads can also include internal paths.
     details = [f"Codex reported {event}."]
-    if event == "PostModelRequest":
+    if event == "PostModelRequest" and quota:
         details.append("The model request failed with a usage-limit error before Codex could complete the turn.")
         retry = re.search(r"try again at ([a-z]{3,9} [0-9]{1,2}(?:st|nd|rd|th)?, [0-9]{4} "
                           r"[0-9]{1,2}:[0-9]{2} [ap]m)", str(payload.get("error")), re.IGNORECASE)
         if retry:
             details.append("Provider retry time: " + retry[1])
-    for key in ("source", "reason", "turn_id", "model", "status"):
+    for key in ("source", "reason", "turn_id", "model", "status", "agent_id", "agent_type"):
         value = payload.get(key)
         if isinstance(value, str) and value and all(c.isalnum() or c in " _-." for c in value):
             details.append(f"{key}: {value}")
-    return create_entry(Path(payload["cwd"]), payload["session_id"], status, summary, "\n".join(details))
+    configured = destination()
+    if event == "UserPromptSubmit":
+        details.append(conversation_details("User prompt", payload.get("prompt"), configured[1]))
+    elif event == "Stop":
+        details.append(conversation_details("Assistant reply", payload.get("last_assistant_message"), configured[1]))
+    return create_entry(Path(payload["cwd"]), payload["session_id"], status, summary, "\n".join(details),
+                        configured_destination=configured, occurred_at=occurred_at)
 
 
 def parser():

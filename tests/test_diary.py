@@ -55,13 +55,55 @@ class DiaryTest(unittest.TestCase):
         selected = self.run_cli("list", "--from", stamp, "--to", stamp)["entries"]
         self.assertEqual(selected, notes[1:2])
 
+    def test_conversation_boundaries(self):
+        tools = self.root / "bin"
+        tools.mkdir()
+        gh = tools / "gh"
+        gh.write_text("#!/bin/sh\nprintf '%s\\n' \"$FIXTURE_PRIVATE\"\n")
+        gh.chmod(0o755)
+        self.env.update(PATH=str(tools) + os.pathsep + self.env["PATH"], FIXTURE_PRIVATE="true")
+        payload = {"cwd": str(self.project), "session_id": "terra", "turn_id": "greeting"}
+        for event, key, message in (("UserPromptSubmit", "prompt", "hello terra, token=example-credential in /home/example/notes"),
+                                    ("Stop", "last_assistant_message", "hello back")):
+            self.run_cli("hook", stdin=json.dumps(dict(payload, hook_event_name=event, **{key:message})))
+        rows = self.run_cli("list")["entries"]
+        self.assertEqual(len(rows), 2)
+        for row, phrase in zip(rows, ("hello terra", "hello back")):
+            markdown = self.run_cli("read", "--path", row["path"])["markdown"]
+            self.assertIn(phrase, markdown)
+            self.assertIn("greeting", markdown)
+            self.assertNotIn("example-credential", markdown)
+            self.assertNotIn("/home/example", markdown)
+        self.env["FIXTURE_PRIVATE"] = "false"
+        self.run_cli("hook", stdin=json.dumps(dict(payload, hook_event_name="Stop",
+                                                   last_assistant_message="unpublished text")))
+        latest = self.run_cli("list")["entries"][-1]
+        public = self.run_cli("read", "--path", latest["path"])["markdown"]
+        self.assertNotIn("unpublished text", public)
+        self.assertIn("private", public)
+        registered = json.loads((ROOT / "hooks/diary.json").read_text())["hooks"]
+        self.assertTrue({"UserPromptSubmit", "Stop", "SessionStart", "SessionEnd", "Interrupt"} <= registered.keys())
+
+    def test_child_agent_lifecycle(self):
+        for event in ("SubagentStart", "SubagentStop"):
+            self.run_cli("hook", stdin=json.dumps({"cwd": str(self.project), "session_id": "parent",
+                         "hook_event_name": event, "agent_id": "child", "agent_type": "worker",
+                         "agent_transcript_path": "/home/example/private-rollout"}))
+        entries = self.run_cli("list")["entries"]
+        self.assertEqual(len(entries), 2)
+        for entry in entries:
+            content = self.run_cli("read", "--path", entry["path"])["markdown"]
+            self.assertIn("agent_id: child", content)
+            self.assertNotIn("private-rollout", content)
+
     def test_quota_hook(self):
         payload = {"cwd": str(self.project), "hook_event_name": "PostModelRequest",
                    "session_id": "quota-thread", "turn_id": "quota-turn"}
         for status, error in (("completed", None), ("failed", "temporary provider error"),
                               ("failed", "You have hit your usage limit.")):
             self.run_cli("hook", stdin=json.dumps(dict(payload, status=status, error=error)))
-        entry, = self.run_cli("list")["entries"]
+        failed, entry = self.run_cli("list")["entries"]
+        self.assertIn("Codex model request failed", self.run_cli("read", "--path", failed["path"])["markdown"])
         text = self.run_cli("read", "--path", entry["path"])["markdown"]
         self.assertIn("- Status: ERROR", text)
         self.assertIn("quota-turn", text)
