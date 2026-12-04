@@ -1,0 +1,5 @@
+/config.toml
+/.diary.lock
+/workspace/
+/workspaces/
+__pycache__/

@@ -1,0 +1,106 @@
+"""Exercise the installed CLI protocol against an isolated Git transport."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+URL = "https://github.com/example/test-diary"
+
+
+class DiaryTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.remote = self.root / "remote.git"
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.skill = self.root / "codex/skills/diary"
+        shutil.copytree(ROOT / "diary/scripts", self.skill / "scripts")
+        subprocess.run(["git", "init", "--bare", "-q", self.remote], check=True)
+        self.env = {**os.environ, "CODEX_HOME": str(self.root / "codex"), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.{self.remote}.insteadOf",
+                    "GIT_CONFIG_VALUE_0": URL, "CODEX_THREAD_ID": "test-thread",
+                    "DIARY_WORKSPACE": "team", "DIARY_REPO_URL": URL}
+        self.script = self.skill / "scripts/diary.py"
+
+    def run_cli(self, *args, stdin=None, ok=True, script=None):
+        proc = subprocess.run([sys.executable, script or self.script, *args], cwd=self.project,
+                              env=({**self.env, "CODEX_HOME": str(self.root / "other-codex")} if script and script != self.script
+                                   else self.env), input=stdin, text=True, capture_output=True)
+        self.assertEqual(ok, proc.returncode == 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout if ok else proc.stderr)
+
+    def test_lifecycle_and_lookup(self):
+        payload = {"cwd": str(self.project), "session_id": "hook-thread", "source": "startup"}
+        for event in ("SessionStart", "Interrupt", "SessionEnd"):
+            self.run_cli("hook", stdin=json.dumps(dict(payload, hook_event_name=event)))
+        folder, = self.run_cli("ls")["paths"]
+        date_folder, = self.run_cli("ls", folder)["paths"]
+        notes = self.run_cli("list", date_folder)["entries"]
+        self.assertEqual(len(notes), 3)
+        entries = [self.run_cli("read", "--path", n["path"])["markdown"] for n in notes]
+        for status, entry in zip(["INFO", "WARNING", "INFO"], entries):
+            self.assertIn(f"- Status: {status}", entry)
+            self.assertIn("hook-thread", entry)
+            self.assertNotIn(str(self.project), entry)
+        stamp = entries[1].split("- Created: ")[1].splitlines()[0]
+        selected = self.run_cli("list", "--from", stamp, "--to", stamp)["entries"]
+        self.assertEqual(selected, notes[1:2])
+
+    def test_quota_hook(self):
+        payload = {"cwd": str(self.project), "hook_event_name": "PostModelRequest",
+                   "session_id": "quota-thread", "turn_id": "quota-turn"}
+        for status, error in (("completed", None), ("failed", "temporary provider error"),
+                              ("failed", "You have hit your usage limit.")):
+            self.run_cli("hook", stdin=json.dumps(dict(payload, status=status, error=error)))
+        entry, = self.run_cli("list")["entries"]
+        text = self.run_cli("read", "--path", entry["path"])["markdown"]
+        self.assertIn("- Status: ERROR", text)
+        self.assertIn("quota-turn", text)
+
+    def test_concurrent_creates_edit_delete(self):
+        # Independent caches exercise remote contention as well as local serialization.
+        other = self.root / "other/scripts"
+        shutil.copytree(self.script.parent, other)
+        def create(i):
+            return self.run_cli("create", "--status", "INFO", "--summary", f"Receipt {i}",
+                                "--details", "-", stdin="line one\nline two\n",
+                                script=self.script if i % 2 else other / "diary.py")
+        with ThreadPoolExecutor(4) as pool:
+            notes = list(pool.map(create, range(4)))
+        self.assertEqual(len({n["path"] for n in notes}), 4)
+        self.assertTrue(all("checkout_warning" not in n for n in notes), notes)
+        self.assertTrue((self.skill / "workspace/.git").is_dir())
+        note = notes[0]
+        selector = ["--date", note["date"], "--time", note["time"], "--id", note["id"]]
+        self.run_cli("edit", *selector, "--status", "ERROR")
+        content = self.run_cli("read", *selector)["markdown"]
+        self.assertIn("- Status: ERROR", content)
+        self.assertIn("line one\nline two\n", content)
+        self.run_cli("delete", "--path", note["path"])
+        self.run_cli("read", *selector, ok=False)
+        self.assertEqual(len(self.run_cli("list")["entries"]), 3)
+
+    def test_configuration_repair(self):
+        self.env.pop("DIARY_REPO_URL")
+        self.assertIn("both", self.run_cli("ls", ok=False)["error"])
+        self.run_cli("configure", "--workspace", "saved", "--repo-url", URL)
+        self.assertEqual(self.run_cli("ls")["workspace"], "saved")
+        self.env.pop("DIARY_WORKSPACE")
+        self.assertEqual(self.run_cli("ls")["workspace"], "saved")
+        self.env.update(DIARY_WORKSPACE="new", DIARY_REPO_URL=URL)
+        self.assertEqual(self.run_cli("ls")["workspace"], "new")
+        self.env["DIARY_WORKSPACE"] = "../invalid"
+        self.assertIn("both", self.run_cli("ls", ok=False)["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()
