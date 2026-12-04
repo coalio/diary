@@ -2,6 +2,7 @@
 """Manage entries on the configured diary branch. Output is JSON."""
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -35,26 +36,31 @@ def instant(value):
     return datetime.fromisoformat(value).astimezone() if value else None
 
 
-def listing(repo, head, args, url, branch):
-    base = checked_prefix(args.prefix.removesuffix("/") if args.prefix != "/" else args.prefix)
-    files = repo.files(head, base)
-    if args.action == "ls":
-        children = set()
-        for path in files:
-            if path == base:
-                children.add(path)
-            else:
-                first, slash, _ = path.removeprefix(base + "/" if base else "").partition("/")
-                children.add((base + "/" if base else "") + first + slash)
-        return {"workspace": branch, "paths": sorted(children)}
-    start, end = instant(args.since), instant(args.until)
+def directory_prefix(path):
+    return checked_prefix(path.removesuffix("/") if path != "/" else path)
+
+
+def list_children(repo, head, prefix) -> list[str]:
+    base = directory_prefix(prefix)
+    children = set()
+    for path in repo.files(head, base):
+        if path == base:
+            children.add(path)
+        else:
+            parent = base + "/" if base else ""
+            first, slash, _ = path.removeprefix(parent).partition("/")
+            children.add(parent + first + slash)
+    return sorted(children)
+
+
+def list_entries(repo, head, prefix, start, end) -> list[dict]:
     if start and end and start > end:
         raise ValueError("from must precede to")
     # A note can be written in another timezone. Rule out distant dates before loading blobs.
     first_day = start.astimezone(timezone.utc).date() if start else None
     last_day = end.astimezone(timezone.utc).date() if end else None
     rows = []
-    for path, oid in files.items():
+    for path, oid in repo.files(head, directory_prefix(prefix)).items():
         try:
             wall_time = note_time(path)
         except ValueError:
@@ -63,64 +69,89 @@ def listing(repo, head, args, url, branch):
             continue
         if last_day and (wall_time.date() - last_day) > timedelta(days=1):
             continue
-        item = receipt(url, branch, path)
+        item = receipt(repo.url, repo.branch, path)
         if start or end:
             created = Entry.parse(repo.read(oid)).created
             stamp = instant(created) if created else wall_time.astimezone()
             if (start and stamp < start) or (end and stamp > end):
                 continue
         rows.append((wall_time, int(item["id"]), path, item))
-    return {"workspace": branch, "entries": [r[-1] for r in sorted(rows)]}
+    return [row[-1] for row in sorted(rows)]
 
 
-def operate(args, cwd, thread):
+@contextmanager
+def open_diary():
     branch, url = destination()
     repo = DiaryRepository(SKILL / "workspace", url, branch)
+    with repo.locked():
+        yield repo, repo.sync_remote_branch()
+
+
+def published_receipt(repo, path, action, commit, previous_head=None) -> dict:
+    result = dict(receipt(repo.url, repo.branch, path), action=action, commit=commit)
+    try:
+        if repo.sync_remote_branch() is None:
+            raise ValueError("branch missing after push")
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        result["checkout_warning"] = str(exc)
+    if action == "delete":
+        result["url"] = entry_url(repo.url, previous_head, path)
+    return result
+
+
+def create_entry(cwd, thread, status, summary, details) -> dict:
     now = datetime.now().astimezone()
     project = project_name(cwd)
-    action = args.action
-    with repo.locked():
-        head = repo.snapshot()
-        if action in ("list", "ls"):
-            return listing(repo, head, args, url, branch)
-        original = None
-        for attempt in range(4):
-            if action == "create":
-                path = next_path(repo.files(head, f"{project}/{day_name(now)}"), project, now)
-                body = render(args.status, args.summary, args.details, thread, now.isoformat())
-            else:
-                path = target(args, project)
-                oid = repo.files(head, path).get(path)
-                if not oid:
-                    raise ValueError("entry does not exist")
-                if attempt and oid != original:
-                    raise ValueError("entry changed concurrently, read it before retrying")
-                original = oid
-                body = None
-                if action != "delete":
-                    content = repo.read(oid)
-                    if action == "read":
-                        return dict(receipt(url, branch, path), markdown=content, commit=head)
-                    entry = Entry.parse(content)
-                    body = render(args.status or entry.status, entry.summary if args.summary is None else args.summary,
-                                  entry.details if args.details is None else args.details, entry.thread,
-                                  entry.created or note_time(path).astimezone().isoformat())
-                    if body == content:
-                        return dict(receipt(url, branch, path), changed=False, commit=head)
-            commit = repo.commit(head, path, body, action)
+    content = render(status, summary, details, thread, now.isoformat())
+    with open_diary() as (repo, head):
+        for _ in range(4):
+            path = next_path(repo.files(head, f"{project}/{day_name(now)}"), project, now)
+            commit = repo.commit(head, path, content, "create")
             if repo.publish(head, commit, path):
-                result = dict(receipt(url, branch, path), action=action, commit=commit)
-                try:
-                    synced = repo.snapshot()
-                    if synced is None:
-                        raise ValueError("branch missing after push")
-                except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                    result["checkout_warning"] = str(exc)
-                if action == "delete":
-                    result["url"] = entry_url(url, head, path)
-                return result
-            head = repo.snapshot()
-        raise RuntimeError("branch kept changing, retry after reading the entry")
+                return published_receipt(repo, path, "create", commit)
+            head = repo.sync_remote_branch()
+    raise RuntimeError("branch kept changing, retry creating the entry")
+
+
+def entry_blob(repo, head, path) -> str:
+    blob = repo.files(head, path).get(path)
+    if not blob:
+        raise ValueError("entry does not exist")
+    return blob
+
+
+def read_entry(repo, head, path) -> dict:
+    content = repo.read(entry_blob(repo, head, path))
+    return dict(receipt(repo.url, repo.branch, path), markdown=content, commit=head)
+
+
+def publish_revision(repo, head, path, original_blob, body, action) -> dict:
+    for _ in range(4):
+        commit = repo.commit(head, path, body, action)
+        if repo.publish(head, commit, path):
+            return published_receipt(repo, path, action, commit, head)
+        head = repo.sync_remote_branch()
+        if repo.files(head, path).get(path) != original_blob:
+            raise ValueError("entry changed concurrently, read it before retrying")
+    raise RuntimeError("branch kept changing, retry after reading the entry")
+
+
+def edit_entry(repo, head, path, status, summary, details) -> dict:
+    if status is None and summary is None and details is None:
+        raise ValueError("provide at least one field to edit")
+    blob = entry_blob(repo, head, path)
+    old = repo.read(blob)
+    entry = Entry.parse(old)
+    updated = render(status or entry.status, entry.summary if summary is None else summary,
+                     entry.details if details is None else details, entry.thread,
+                     entry.created or note_time(path).astimezone().isoformat())
+    if updated == old:
+        return dict(receipt(repo.url, repo.branch, path), changed=False, commit=head)
+    return publish_revision(repo, head, path, blob, updated, "edit")
+
+
+def delete_entry(repo, head, path) -> dict:
+    return publish_revision(repo, head, path, entry_blob(repo, head, path), None, "delete")
 
 
 def handle_hook(payload):
@@ -150,8 +181,7 @@ def handle_hook(payload):
         value = payload.get(key)
         if isinstance(value, str) and value and all(c.isalnum() or c in " _-." for c in value):
             details.append(f"{key}: {value}")
-    return operate(argparse.Namespace(action="create", status=status, summary=summary, details="\n".join(details)),
-                   Path(payload["cwd"]), payload["session_id"])
+    return create_entry(Path(payload["cwd"]), payload["session_id"], status, summary, "\n".join(details))
 
 
 def parser():
@@ -190,9 +220,24 @@ def main():
         else:
             if getattr(args, "details", None) == "-":
                 args.details = sys.stdin.read()
-            if args.action == "edit" and all(getattr(args, k) is None for k in ("status", "summary", "details")):
-                raise ValueError("provide at least one field to edit")
-            result = operate(args, Path.cwd(), os.getenv("CODEX_THREAD_ID") or "unknown")
+            if args.action == "create":
+                result = create_entry(Path.cwd(), os.getenv("CODEX_THREAD_ID") or "unknown",
+                                      args.status, args.summary, args.details)
+            else:
+                with open_diary() as (repo, head):
+                    if args.action == "ls":
+                        result = {"workspace": repo.branch, "paths": list_children(repo, head, args.prefix)}
+                    elif args.action == "list":
+                        entries = list_entries(repo, head, args.prefix, instant(args.since), instant(args.until))
+                        result = {"workspace": repo.branch, "entries": entries}
+                    else:
+                        path = target(args, project_name(Path.cwd()))
+                        if args.action == "read":
+                            result = read_entry(repo, head, path)
+                        elif args.action == "edit":
+                            result = edit_entry(repo, head, path, args.status, args.summary, args.details)
+                        else:
+                            result = delete_entry(repo, head, path)
         print(json.dumps(result))
     except (ValueError, KeyError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         msg = str(exc)

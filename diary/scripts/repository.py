@@ -72,7 +72,7 @@ class DiaryRepository:
         git(self.cache, "update-ref", "refs/remotes/origin/" + self.branch, head)
         git(self.cache, "branch", "--set-upstream-to=origin/" + self.branch, self.branch)
 
-    def snapshot(self):
+    def sync_remote_branch(self) -> str | None:
         remote = git(self.cache, "ls-remote", "--heads", self.url, self.ref).stdout.strip()
         if not remote:
             return None
@@ -125,7 +125,7 @@ class DiaryRepository:
         if proc and not proc.returncode:
             return True
         try:
-            current = self.snapshot()
+            current = self.sync_remote_branch()
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
             raise RuntimeError(f"push unconfirmed, verify {path} at commit {commit} before retrying: {exc}") from exc
         if current and not git(self.cache, "merge-base", "--is-ancestor", commit, current, check=False).returncode:
