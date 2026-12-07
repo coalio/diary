@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from urllib.parse import quote
 
+from asana_context import checked_asana_task_id
 from repository import git
 
 MONTHS = ("January February March April May June July August September October November December").split()
@@ -59,13 +60,14 @@ def next_path(paths, project, now):
     return f"{base}{max(ids, default=0) + 1:03}.md"
 
 
-def render(status, summary, details, thread, created):
+def render(status, summary, details, thread, created, asana_task_id=None):
     if status not in STATUSES or not summary.strip() or len(summary.splitlines()) != 1 or not details.strip():
         raise ValueError("provide a valid status, one-line summary and nonempty details")
     if any(c in thread for c in "\r\n"):
         raise ValueError("invalid thread id")
+    asana = f"- Asana Task ID: {checked_asana_task_id(asana_task_id)}\n" if asana_task_id is not None else ""
     return (f"# Summary\n\n{summary.strip()}\n\n# Metadata\n\n- Status: {status}\n"
-            f"- Thread ID: {thread}\n- Created: {created}\n\n# Details\n\n{details}")
+            f"- Thread ID: {thread}\n- Created: {created}\n{asana}\n# Details\n\n{details}")
 
 
 @dataclass(frozen=True)
@@ -75,13 +77,19 @@ class Entry:
     details: str
     thread: str
     created: str | None
+    asana_task_id: str | None = None
 
     @classmethod
     def parse(cls, content):
         summary, rest = content.removeprefix("# Summary\n\n").split("\n\n# Metadata\n", 1)
         meta, details = rest.split("\n# Details\n\n", 1)
         fields = dict(line[2:].split(": ", 1) for line in meta.splitlines() if line.startswith("- ") and ": " in line)
-        return cls(fields["Status"], summary.strip(), details, fields.get("Thread ID", "unknown"), fields.get("Created"))
+        raw_id = fields.get("Asana Task ID")
+        try:
+            task = checked_asana_task_id(raw_id)
+        except ValueError:
+            task = None
+        return cls(fields["Status"], summary.strip(), details, fields.get("Thread ID", "unknown"), fields.get("Created"), task)
 
 
 def entry_url(url, revision, path):

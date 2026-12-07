@@ -84,6 +84,62 @@ class DiaryTest(unittest.TestCase):
         registered = json.loads((ROOT / "hooks/diary.json").read_text())["hooks"]
         self.assertTrue({"UserPromptSubmit", "Stop", "SessionStart", "SessionEnd", "Interrupt"} <= registered.keys())
 
+    def test_asana_task_context_and_privacy(self):
+        tools = self.root / "bin"
+        tools.mkdir()
+        gh = tools / "gh"
+        gh.write_text("#!/bin/sh\nprintf '%s\\n' \"$FIXTURE_PRIVATE\"\n")
+        gh.chmod(0o755)
+        self.env.update(PATH=str(tools) + os.pathsep + self.env["PATH"], FIXTURE_PRIVATE="true")
+        first, second = "1200000000000001", "1200000000000002"
+        link = f"https://app.asana.com/1/42/project/71/task/{first}?focus=true"
+
+        def hook(event, thread, turn=None, **extra):
+            self.run_cli("hook", stdin=json.dumps({"cwd": str(self.project), "session_id": thread,
+                         "turn_id": turn, "hook_event_name": event, **extra}))
+            row = self.run_cli("list")["entries"][-1]
+            return self.run_cli("read", "--path", row["path"])
+
+        def tagged(entry, expected):
+            self.assertEqual(entry["asana_task_id"], expected)
+            metadata = entry["markdown"].split("# Metadata", 1)[1].split("# Details", 1)[0]
+            if expected:
+                self.assertIn(f"- Asana Task ID: {expected}", metadata)
+            else:
+                self.assertNotIn("Asana Task ID:", metadata)
+
+        tagged(hook("SessionStart", "test-thread"), None)
+        tagged(hook("UserPromptSubmit", "test-thread", "a", prompt=f"Review [{first}]({link})"), first)
+        tagged(hook("Stop", "test-thread", "a", last_assistant_message=f"also mentioned {second}"), first)
+        tagged(hook("UserPromptSubmit", "test-thread", "a2", prompt="continue the review"), first)
+        tagged(hook("Stop", "test-thread", "missing", last_assistant_message="unmatched"), None)
+        tagged(hook("Stop", "other-thread", "a", last_assistant_message="unrelated"), None)
+        tagged(hook("UserPromptSubmit", "test-thread", "b",
+                    prompt=f"Asana Task ID: {second}\nPrior context: {link}"), second)
+        tagged(hook("Stop", "test-thread", "a", last_assistant_message="late reply"), first)
+        tagged(hook("Stop", "test-thread", "b", last_assistant_message="second reply"), second)
+        note = self.run_cli("create", "--status", "INFO", "--summary", "Checkpoint", "--details", "ready")
+        self.assertEqual(note["asana_task_id"], second)
+        self.run_cli("edit", "--path", note["path"], "--summary", "Updated checkpoint")
+        tagged(self.run_cli("read", "--path", note["path"]), second)
+        note = self.run_cli("create", "--status", "INFO", "--summary", "Explicit", "--details", "ready",
+                            "--asana-task-id", link)
+        self.assertEqual(note["asana_task_id"], first)
+        tagged(hook("UserPromptSubmit", "test-thread", "c",
+                    prompt=f"{link} and https://app.asana.com/0/0/{second}/f"), None)
+        tagged(hook("Stop", "test-thread", "c", last_assistant_message="ambiguous"), None)
+        tagged(hook("UserPromptSubmit", "test-thread", "d", prompt=f"Asana Task ID: {first}"), first)
+        tagged(hook("UserPromptSubmit", "test-thread", "e", prompt="Asana Task ID: none"), None)
+        tagged(hook("Stop", "test-thread", "e", last_assistant_message="cleared"), None)
+
+        self.env["DIARY_WORKSPACE"] = "other-branch"
+        tagged(hook("SessionStart", "test-thread"), None)
+        self.env["DIARY_WORKSPACE"] = "team"
+        self.env["FIXTURE_PRIVATE"] = "false"
+        public = hook("Stop", "test-thread", "d", last_assistant_message=f"hidden {first}")
+        tagged(public, None)
+        self.assertNotIn(first, public["markdown"])
+
     def test_child_agent_lifecycle(self):
         for event in ("SubagentStart", "SubagentStop"):
             self.run_cli("hook", stdin=json.dumps({"cwd": str(self.project), "session_id": "parent",

@@ -8,10 +8,12 @@ import json
 import os
 import re
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 
-from conversations import conversation_details
+from asana_context import checked_asana_task_id, resolve_task
+from conversations import conversation_details, private_repository
 from entries import (STATUSES, Entry, checked_prefix, day_name, entry_url, next_path, note_time,
                      project_name, receipt, render)
 from repository import DiaryRepository, GitError
@@ -100,16 +102,17 @@ def published_receipt(repo, path, action, commit, previous_head=None) -> dict:
     return result
 
 
-def create_entry(cwd, thread, status, summary, details, *, configured_destination=None, occurred_at=None) -> dict:
+def create_entry(cwd, thread, status, summary, details, *, configured_destination=None, occurred_at=None,
+                 asana_task_id=None) -> dict:
     now = (occurred_at or datetime.now()).astimezone()
     project = project_name(cwd)
-    content = render(status, summary, details, thread, now.isoformat())
+    content = render(status, summary, details, thread, now.isoformat(), asana_task_id)
     with open_diary(configured_destination) as (repo, head):
         for _ in range(4):
             path = next_path(repo.files(head, f"{project}/{day_name(now)}"), project, now)
             commit = repo.commit(head, path, content, "create")
             if repo.publish(head, commit, path):
-                return published_receipt(repo, path, "create", commit)
+                return dict(published_receipt(repo, path, "create", commit), asana_task_id=asana_task_id)
             head = repo.sync_remote_branch()
     raise RuntimeError("branch kept changing, retry creating the entry")
 
@@ -123,7 +126,11 @@ def entry_blob(repo, head, path) -> str:
 
 def read_entry(repo, head, path) -> dict:
     content = repo.read(entry_blob(repo, head, path))
-    return dict(receipt(repo.url, repo.branch, path), markdown=content, commit=head)
+    try:
+        task = Entry.parse(content).asana_task_id
+    except (KeyError, ValueError):
+        task = None
+    return dict(receipt(repo.url, repo.branch, path), markdown=content, commit=head, asana_task_id=task)
 
 
 def publish_revision(repo, head, path, original_blob, body, action) -> dict:
@@ -145,7 +152,7 @@ def edit_entry(repo, head, path, status, summary, details) -> dict:
     entry = Entry.parse(old)
     updated = render(status or entry.status, entry.summary if summary is None else summary,
                      entry.details if details is None else details, entry.thread,
-                     entry.created or note_time(path).astimezone().isoformat())
+                     entry.created or note_time(path).astimezone().isoformat(), entry.asana_task_id)
     if updated == old:
         return dict(receipt(repo.url, repo.branch, path), changed=False, commit=head)
     return publish_revision(repo, head, path, blob, updated, "edit")
@@ -153,6 +160,14 @@ def edit_entry(repo, head, path, status, summary, details) -> dict:
 
 def delete_entry(repo, head, path) -> dict:
     return publish_revision(repo, head, path, entry_blob(repo, head, path), None, "delete")
+
+
+def optional_task(configured, thread, turn=None, **kwargs):
+    try:
+        return resolve_task(SKILL / ".asana-bindings.sqlite3", configured, thread, turn, **kwargs)
+    except (OSError, sqlite3.Error):
+        # A local bookkeeping failure should not suppress the diary event itself.
+        return None
 
 
 def handle_hook(payload, *, occurred_at=None):
@@ -190,12 +205,18 @@ def handle_hook(payload, *, occurred_at=None):
         if isinstance(value, str) and value and all(c.isalnum() or c in " _-." for c in value):
             details.append(f"{key}: {value}")
     configured = destination()
+    private = private_repository(configured[1])
+    thread = payload["session_id"]
     if event == "UserPromptSubmit":
-        details.append(conversation_details("User prompt", payload.get("prompt"), configured[1]))
+        details.append(conversation_details("User prompt", payload.get("prompt"), configured[1], verified_private=private))
     elif event == "Stop":
-        details.append(conversation_details("Assistant reply", payload.get("last_assistant_message"), configured[1]))
-    return create_entry(Path(payload["cwd"]), payload["session_id"], status, summary, "\n".join(details),
-                        configured_destination=configured, occurred_at=occurred_at)
+        details.append(conversation_details("Assistant reply", payload.get("last_assistant_message"), configured[1],
+                                            verified_private=private))
+    task = (optional_task(configured, thread, payload.get("turn_id"),
+                          prompt=payload.get("prompt"), submit=(event == "UserPromptSubmit"))
+            if private else None)
+    return create_entry(Path(payload["cwd"]), thread, status, summary, "\n".join(details),
+                        configured_destination=configured, occurred_at=occurred_at, asana_task_id=task)
 
 
 def parser():
@@ -216,6 +237,8 @@ def parser():
             for key in ("path", "date", "time", "project"):
                 cmd.add_argument("--" + key)
             cmd.add_argument("--id", type=int)
+        if action == "create":
+            cmd.add_argument("--asana-task-id", type=checked_asana_task_id, help="numeric task ID or Asana task URL")
         if action in ("create", "edit"):
             cmd.add_argument("--status", choices=STATUSES, required=action == "create")
             cmd.add_argument("--summary", required=action == "create")
@@ -235,8 +258,13 @@ def main():
             if getattr(args, "details", None) == "-":
                 args.details = sys.stdin.read()
             if args.action == "create":
-                result = create_entry(Path.cwd(), os.getenv("CODEX_THREAD_ID") or "unknown",
-                                      args.status, args.summary, args.details)
+                configured = destination()
+                thread = os.getenv("CODEX_THREAD_ID") or "unknown"
+                task = None
+                if (args.asana_task_id or thread != "unknown") and private_repository(configured[1]):
+                    task = args.asana_task_id or optional_task(configured, thread)
+                result = create_entry(Path.cwd(), thread, args.status, args.summary, args.details,
+                                      configured_destination=configured, asana_task_id=task)
             else:
                 with open_diary() as (repo, head):
                     if args.action == "ls":

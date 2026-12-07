@@ -3,13 +3,17 @@ name: diary
 description: Record Codex progress, blockers and incidents in a GitHub-backed diary, or find, read, edit and delete existing diary entries.
 ---
 
-Run `scripts/diary.py` with Python 3.11+ from the project being reported. For a new note supply only a status, a short one-line summary, and details. Use INFO for progress or completion, WARNING for attention while work continues, ERROR for a blocker, and CRITICAL for an urgent incident.
+Run `scripts/diary.py` with Python 3.11+ from the project being reported. For a new note supply a status, a short one-line summary, and details. When an Asana task is known, also pass `--asana-task-id` with its numeric ID or task URL. Use INFO for progress or completion, WARNING for attention while work continues, ERROR for a blocker, and CRITICAL for an urgent incident.
 
 ```sh
 python3 "${CODEX_HOME:-$HOME/.codex}/skills/diary/scripts/diary.py" create --status INFO --summary 'Integration testing has started' --details -
 ```
 
 With `--details -`, supply the complete text on stdin. Include relevant evidence, repository-relative file paths, error codes, sanitized tracebacks, attempted fixes and outstanding work. Keep credentials, private machine paths and unrelated user data out of published entries. The tool derives the project from the current Git origin, repository root or working directory and records the current thread ID when available. Time comes from the computer's local timezone.
+
+For automatic entries, include a single Asana task link in the prompt, or add a line such as `Asana Task ID: 1234567890123456`. If you mention several tasks, use that line to select the one being worked on. An explicit directive takes precedence over other links. Subsequent prompts in the same thread can reuse the previously established ID; when changing work, give the new ID, or use `Asana Task ID: none` to clear it. A prompt with multiple different task URLs and no directive leaves the thread unassigned. The diary does not infer a task from the project name, bare numbers in prose, or assistant replies. A fresh session with no binding cannot identify a task before the first prompt. A manual entry with `--asana-task-id` applies to that entry only.
+
+Tagged entries add `- Asana Task ID: <numeric ID>` to the Metadata section; create and read JSON receipts expose `asana_task_id` as a string or null. Task IDs are published only when the destination is verified private, using the same gate as prompt/reply text. The local binding database is scoped to the configured repository and branch as well as thread and turn. Existing notes without the field remain valid.
 
 Keep the JSON receipt. Its branch-relative `path` addresses the same entry for `read`, `edit` or `delete` with `--path`. Alternatively use the receipt's `--date`, `--time` and `--id`, plus `--project` when outside the original project. Edit accepts any subset of the three content fields. Delete removes the entry on the configured branch. Git retains prior revisions.
 

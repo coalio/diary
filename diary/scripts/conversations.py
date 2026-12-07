@@ -34,9 +34,10 @@ def conversation_text(text):
     return PATH_OR_URL.sub(lambda m: m[0] if m[0].startswith(("https://", "http://")) else "[local path]", text)
 
 
-def conversation_details(label, text, url):
+def conversation_details(label, text, url, *, verified_private=None):
     if not isinstance(text, str) or not text.strip():
         return f"{label}: Codex supplied no text."
-    if not private_repository(url):
+    private = private_repository(url) if verified_private is None else verified_private
+    if not private:
         return f"{label}: text withheld because the destination could not be verified as private."
     return f"{label}:\n\n{conversation_text(text)}"

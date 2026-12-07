@@ -3,3 +3,4 @@
 /workspace/
 /workspaces/
 __pycache__/
+/.asana-bindings.sqlite3*
